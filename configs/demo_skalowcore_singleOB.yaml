@@ -1,0 +1,67 @@
+global:
+  res_dir: demo_skalowcore_singleOB
+  input_spectra: ./inputs/smooth_spectra_dataset.pkl
+  use_no_flux: False
+  keep_zarr: False
+  keep_ms: False
+  total_bandwidth: 8e6 #in Hz
+
+
+satcat_sampling:
+  constellations: [starlink_filing1, starlink_filing2]
+  ndec: 1800
+  nra: 3600
+  npoints: 2000
+  dt: 5.0
+  Lfov: 1.0 #reduced to 1 deg to have the simulation run in one batch. To match the Ska Low AA* FoV, set Lfov to 4.0 deg.
+  seed: 1000
+
+imaging_params:
+  u_max: 2000 #Maximum baseline to form the image (in lambda). Put None to ignore.
+  baseline_step: 1
+  columns: ['vis_rfi']
+  within_sim: true
+  fov_deg: 4
+  dx_arcsec: 30.0
+
+ps_params:
+  u_min: 30
+  u_max: 1000
+  overwrite: True
+  window_fct: blackmanharris
+  filter_kpar_min: 0.01 #h cMpc^-1, modes excluded from the spherical average
+
+telescope:
+  name: SKA-Low-AA*-2000m
+
+observation:
+  target_name: target
+  ra: 27.0
+  dec: -30.0
+  start_time_lha: 0.0 #deg
+  int_time: 10.0
+  n_time: 360 #so this is 1 hour of observation with 10s integration time
+  n_int: 200
+  start_freq: 157e6
+  chan_width: 1e5
+  n_freq: 80
+  SEFD: 1610 #is 1470/sqrt(12.5) -> corresponds to 12.5 time the observational time.
+  auto_corrs: False
+  no_w: False
+  random_seed: 10000
+
+output:
+  path: results/demo_skalowcore_singleOB
+  prefix: SKALowAAstar
+  overwrite: True
+  zarr: True
+  ms: False
+  save_arrays: ['bl_uvw', 'vis_rfi']
+
+diagnostics:
+  uv_cov: True
+  src_alt: False
+  rfi_seps: False
+
+dask:
+  max_chunk_MB: 100.0

@@ -1,0 +1,45 @@
+# Whitelist: ignore everything at the top level, then re-include what is shared.
+/*
+
+# Top-level files
+!/.gitignore
+!/LICENSE
+!/README.md
+!/environment.yml
+!/tabsim_array.sh
+!/satcat_array.sh
+!/submit_sim.sh
+
+# Documentation (figures for the README)
+!/docs/
+
+# Pipeline code (not scripts/scratch/)
+!/scripts/
+/scripts/*
+!/scripts/*.py
+
+# Demo configs only (generated templates and chunk configs stay local)
+!/configs/
+/configs/*
+!/configs/demo_skalowcore_singleOB.yaml
+
+# One spectra dataset, used by the demo config
+!/inputs/
+/inputs/*
+!/inputs/smooth_spectra_dataset.pkl
+
+# Output folders: shipped empty (only their .gitkeep) so the layout is visible.
+# results/ is not shipped: create it or symlink it to scratch.
+!/imagecubes/
+!/sat_catalogues/
+!/powerspectra/
+!/logs/
+/imagecubes/*
+/sat_catalogues/*
+/powerspectra/*
+/logs/*
+!/*/.gitkeep
+
+# Anywhere
+__pycache__/
+.ipynb_checkpoints/
