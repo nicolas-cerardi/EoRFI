@@ -85,8 +85,42 @@ def print_all_channel_rms(file_img_paths, tag):
         else:
             print(f"All-channel RMS {tag} ({res_dir}): {np.sqrt(np.mean(np.square(rms))):.6e} Jy/beam")
 
-def make_noise_ps_cube(config, min_weight=10):
-    """Emulates a ps_eor only cube, so to apply filtering later on a true tab-sim generated cube."""
+def horizon_factor(ob_configs, n_samples=100):
+    """Slope of the full-sky horizon line relative to the flat-sky one, for a phase-tracking array
+    (Munshi et al. 2025, A&A 693, A276, Eq. 15; same as pslines.get_horizon(kind='lst')):
+    k_par = F * wedge_fct(90 deg, z, k_per), with F = (1 + cos a0) / sin a0 = cot(a0/2) and
+    a0 the phase-centre altitude. F = 1 at zenith and grows as the phase centre gets lower.
+    F is taken at the lowest altitude reached by any OB (pslines: max over the observation;
+    here over all combined OBs, since the combined cube holds all their data).
+
+    The hour angle runs from start_time_lha (tabsim, degrees) over n_time * int_time at the
+    sidereal rate. Returns (F, lowest altitude in degrees).
+    """
+    sidereal_deg_per_s = 360 / 86164.0905
+    alt_min = np.inf
+    for ob_config in ob_configs:
+        obs = ob_config["observation"]
+        lat = PS_TELESCOPES[ob_config["telescope"]["name"].lower()].location.lat.rad
+        dec = np.radians(obs["dec"])
+        duration_s = obs["n_time"] * obs["int_time"]
+        ha = np.radians(obs["start_time_lha"] + np.linspace(0, duration_s, n_samples) * sidereal_deg_per_s)
+        alt = np.arcsin(np.sin(lat) * np.sin(dec) + np.cos(lat) * np.cos(dec) * np.cos(ha))
+        alt_min = min(alt_min, alt.min())
+    if alt_min <= 0:
+        print(f"WARNING: phase centre below the horizon (altitude {np.degrees(alt_min):.1f} deg), full-sky horizon line undefined")
+        return np.nan, np.degrees(alt_min)
+    return (1 + np.cos(alt_min)) / np.sin(alt_min), np.degrees(alt_min)
+
+def make_noise_ps_cube(config, ps_params=None, min_weight=10):
+    """Emulates a ps_eor only cube, so to apply filtering later on a true tab-sim generated cube.
+
+    config: OB config (observation, telescope, imaging). ps_params: the PS config's ps_params
+    (uv range, filters, window); defaults to config["ps_params"]. In combine mode config is an OB
+    template, whose own ps_params are those of the master it was generated from, not those of the
+    PS config being run.
+    """
+    if ps_params is None:
+        ps_params = config["ps_params"]
     TIME_RES = 10  # s
     TOT_TIME_SEC = config["observation"]["n_time"] * config["observation"]["int_time"]  # s
     # The two packages use different units: tabsim's start_time_lha is in degrees,
@@ -97,10 +131,11 @@ def make_noise_ps_cube(config, min_weight=10):
     FREQ_END = FREQ_START + float(config["global"]["total_bandwidth"])
     DF = float(config["observation"]["chan_width"])
     N_POL_AVG = 2
-    FILTER_KPAR_MIN = float(config["ps_params"].get("filter_kpar_min", 0.05))  # h cMpc^-1, modes excluded from the spherical average
-    FILTER_WEDGE_THETA = 0  # deg
+    FILTER_KPAR_MIN = float(ps_params.get("filter_kpar_min", 0.05))  # h cMpc^-1, modes excluded from the spherical average
+    FILTER_WEDGE_THETA = float(ps_params.get("filter_wedge_theta", 0.0))  # deg
     print(FREQ_START, type(FREQ_START), FREQ_END, type(FREQ_END), DF, type(DF))
-    oversampling_factor = 1 / (config["ps_params"]["u_max"] * np.radians( config["imaging_params"]["dx_arcsec"] / 3600))
+    print(f"PS filters: filter_kpar_min = {FILTER_KPAR_MIN}, filter_wedge_theta = {FILTER_WEDGE_THETA} deg")
+    oversampling_factor = 1 / (ps_params["u_max"] * np.radians( config["imaging_params"]["dx_arcsec"] / 3600))
     n_pix = get_n_pix(config)
     dx_deg = config["imaging_params"]["dx_arcsec"] / 3600
     fov_deg = (n_pix - 0.5) * dx_deg
@@ -109,7 +144,7 @@ def make_noise_ps_cube(config, min_weight=10):
     telescope = PS_TELESCOPES[config["telescope"]["name"].lower()]()
     observation = obssimu.TelescopeSimu(
         telescope, freqs, dec_deg=config["observation"]["dec"], hal=HAL, har=HAR,
-        umin=config["ps_params"]["u_min"], umax=config["ps_params"]["u_max"], timeres=TIME_RES
+        umin=ps_params["u_min"], umax=ps_params["u_max"], timeres=TIME_RES
     )
 
     coverage = observation.image_gridding(
@@ -122,13 +157,14 @@ def make_noise_ps_cube(config, min_weight=10):
         filter_kpar_min=FILTER_KPAR_MIN,
         filter_wedge_theta=FILTER_WEDGE_THETA
     )
-    ps_gen.config.window_fct = config["ps_params"].get("window_fct", "boxcar")
+    ps_gen.config.window_fct = ps_params.get("window_fct", "boxcar")
     print("PS gen window function:", ps_gen.config.window_fct)
     return pseor_noisecube, ps_gen
 
-def compute_datacube(files_image, files_psf, config):
-    u_min = config["ps_params"]["u_min"]
-    u_max = config["ps_params"]["u_max"]
+def compute_datacube(files_image, files_psf, config, ps_params):
+    """config: the OB's config; ps_params: the PS config's ps_params (see make_noise_ps_cube)."""
+    u_min = ps_params["u_min"]
+    u_max = ps_params["u_max"]
     theta_fov = np.deg2rad(config["imaging_params"]["fov_deg"])
     print("theta fov:", theta_fov)
     # ps_eor defaults: 0.5, 0.01 
@@ -137,11 +173,11 @@ def compute_datacube(files_image, files_psf, config):
     datacube_cal = CartDataCube.load_from_fits_image_and_psf(
         files_image, files_psf, 
         u_min, u_max, theta_fov, 
-        abs_min_weight=0.2, min_weight_ratio=0.01, 
+        abs_min_weight=0.4, min_weight_ratio=0.03, 
     )
     assert datacube_cal.meta.shape[0] == get_n_pix(config), f"image is {datacube_cal.meta.shape[0]} px but config implies {get_n_pix(config)}: re-image"
 
-    pseor_noisecube, ps_gen = make_noise_ps_cube(config)
+    pseor_noisecube, ps_gen = make_noise_ps_cube(config, ps_params)
     datacube_cal_flagged, _ = datacube.get_common_cube(datacube_cal, pseor_noisecube)
     return datacube_cal, datacube_cal_flagged, ps_gen
 
@@ -239,18 +275,25 @@ def save2txt(ps2d_obj, filename):
 
 
 
-def plot_and_save(ps_obj, config, z, ps_dim='Spatial', ps_kind='CAL', savetxt=False):
-    """z: redshift of the cube's mean frequency, for the horizon wedge line of the PS2D."""
+def plot_and_save(ps_obj, config, z, ps_dim='Spatial', ps_kind='CAL', savetxt=False, horizon=None):
+    """z: redshift of the cube's mean frequency, for the horizon wedge lines of the PS2D.
+    horizon: (F, lowest altitude in deg) from horizon_factor; the PS2D then also shows the
+    full-sky horizon line F * flat-sky line."""
     #print(ps_obj.data)
     if np.all(ps_obj.data == 0):
         print(f"{ps_kind} data is only 0, ps not plotted nor saved")
     else:
         if ps_dim == '2D': #ps_eor's ps2d plot in linear scale is flipped in k_par, so here is a custom plot
             fig, ax = plt.subplots(1,1, figsize=(8,6))
-            vmin, vmax = 1e-10, 5e-1 #for smooth:1e-10, 5e-1; for noise 1e-3, 2e1
+            vmin, vmax = 1e-15, 5e-1 #for smooth:1e-10, 5e-1; for noise 1e-3, 2e1
 
             im = ax.pcolormesh(ps_obj.k_per, ps_obj.k_par, np.where(ps_obj.data > 0, ps_obj.data, np.nan), norm=LogNorm(vmin=vmin, vmax=vmax), shading='nearest')
-            ax.plot(ps_obj.k_per, psutil.wedge_fct(np.radians(90), z, ps_obj.k_per), c='white', ls='-', lw=0.8)
+            flat_horizon = psutil.wedge_fct(np.radians(90), z, ps_obj.k_per)
+            ax.plot(ps_obj.k_per, flat_horizon, c='white', ls=':', lw=0.8, label='flat-sky horizon')
+            if horizon is not None and np.isfinite(horizon[0]):
+                ax.plot(ps_obj.k_per, horizon[0] * flat_horizon, c='white', ls='-', lw=0.8,
+                        label=f'full-sky horizon ($a_{{min}}$ = {horizon[1]:.1f}°)')
+            ax.legend(loc='upper left', fontsize=8, facecolor='grey', framealpha=0.5, labelcolor='white')
             ax.axhline(y=float(config["ps_params"].get("filter_kpar_min",0.05)), c='white', ls='-', lw=0.8)
             ax.axhline(y=ps_obj.k_par.min(), c='r', ls=':', lw=0.8)
             fig.colorbar(im, ax=ax, label=r'P [K$^2$ h$^{-3}$ cMpc$^3$]')
@@ -313,7 +356,7 @@ def main():
             weighting_mode="full",
         )
         for ob_config in ob_configs.values():
-            dcube_tmp, dcube_tmp_flag, ps_gen = compute_datacube(file_img_paths[ob_config['global']['res_dir']], file_psf_paths[ob_config['global']['res_dir']], ob_config)
+            dcube_tmp, dcube_tmp_flag, ps_gen = compute_datacube(file_img_paths[ob_config['global']['res_dir']], file_psf_paths[ob_config['global']['res_dir']], ob_config, config["ps_params"])
             #print(type(dcube_tmp.copy()), type(dcube_tmp_flag.copy().filter_uvrange(config["ps_params"]["u_min"], config["ps_params"]["u_max"])))
             combiner.add(dcube_tmp.copy(),
                         ob_config['global']['res_dir']
@@ -333,6 +376,8 @@ def main():
     # used for the horizon wedge line of the PS2D plots.
     z = psutil.freq_to_z(np.mean(dcube.freqs))
     print(f"Mean frequency {np.mean(dcube.freqs)/1e6:.3f} MHz, z = {z:.4f}")
+    horizon = horizon_factor(ob_configs.values())
+    print(f"Full-sky horizon line: {horizon[0]:.3f} x flat-sky line (lowest phase-centre altitude {horizon[1]:.1f} deg)")
 
     resdict_rfi = compute_power_spectra(dcube, dcube_flag, ps_gen, config, plot_weights=True)
     #print shapes
@@ -348,8 +393,8 @@ def main():
     plot_and_save(resdict_rfi['unflagged']['spatial'], config, z, ps_dim='Spatial', ps_kind=kind, savetxt=True)
     plot_and_save(resdict_rfi['flagged']['spatial'], config, z, ps_dim='Spatial', ps_kind=f'{kind}_flag', savetxt=True)
     #plot_and_save(spatial_ps_rfi, config, scale, ps_dim='Spatial', ps_kind='RFI', savetxt=False)
-    plot_and_save(resdict_rfi['unflagged']['2d'], config, z, ps_dim='2D', ps_kind=kind, savetxt=True)
-    plot_and_save(resdict_rfi['flagged']['2d'], config, z, ps_dim='2D', ps_kind=f'{kind}_flag', savetxt=True)
+    plot_and_save(resdict_rfi['unflagged']['2d'], config, z, ps_dim='2D', ps_kind=kind, savetxt=True, horizon=horizon)
+    plot_and_save(resdict_rfi['flagged']['2d'], config, z, ps_dim='2D', ps_kind=f'{kind}_flag', savetxt=True, horizon=horizon)
     #plot_and_save(ps2d_rfi, config, scale, ps_dim='2D', ps_kind='RFI', savetxt=False)
     plot_and_save(resdict_rfi['unflagged']['spherical'], config, z, ps_dim='Spherical', ps_kind=kind, savetxt=True)
     plot_and_save(resdict_rfi['flagged']['spherical'], config, z, ps_dim='Spherical', ps_kind=f'{kind}_flag', savetxt=True)
